@@ -753,7 +753,8 @@ class PurchaseOrdersStream(Unit4Stream):
         return workers
 
     def request_records(self, context) -> t.Iterable[dict]:
-        seen_ids: set[str] = set()
+        # Buffer the scan so later versions replace whole orders before Singer emission.
+        orders_by_id: dict[str, dict] = {}
         for page in self._request_pages(context, self.purchase_order_request_workers):
             for record in page:
                 value = record.get("id")
@@ -763,14 +764,8 @@ class PurchaseOrdersStream(Unit4Stream):
                     or not str(value).strip()
                 ):
                     raise FatalAPIError("Unit4 purchase order has a missing or invalid id.")
-                order_id = str(value)
-                if order_id in seen_ids:
-                    raise FatalAPIError(
-                        f"Duplicate Unit4 purchase order {order_id!r}; "
-                        "pagination may have changed during extraction."
-                    )
-                seen_ids.add(order_id)
-            yield from page
+                orders_by_id[str(value)] = record
+        yield from orders_by_id.values()
 
 
 def _parse_day(value: t.Any) -> date:

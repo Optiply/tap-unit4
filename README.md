@@ -113,12 +113,18 @@ See the complete [Nestinox ETL migration reference](ETL_REFERENCE.md).
   Consume responses in offset order; parsing, pagination guards and Singer emission
   stay on the main thread. Up to `workers - 1` speculative pages beyond the end may
   already be requested; their records are never emitted.
-  Missing/invalid IDs, duplicate IDs within or across pages, oversized pages and
-  failures on required pages abort the scan rather than silently drop or deduplicate
-  data. IDs are compared as strings and retained for the scan; buffered payloads are
-  bounded by the worker count. Failed scans restart at offset `1` with the last successful boundary.
-  Offset pagination still requires stable source ordering: duplicate detection cannot
-  prove that no unseen orders were skipped if Unit4 changes the dataset during a run.
+  Duplicate IDs within or across pages keep the last whole PO payload observed in
+  offset order; numeric and string IDs are compared as strings. Each unique PO is
+  emitted once, only after every required page succeeds. Final versions determine
+  the earliest-unfinished-date bookmark; superseded statuses and lines are discarded.
+  The scan buffers one full payload per unique PO, so memory grows with the number
+  and size of unique orders, not only with the worker count.
+  Missing/invalid IDs, oversized pages, consecutive full pages with identical ordered
+  IDs, and failures on required pages still abort. Required-page failures emit no
+  purchase orders; failed scans restart at offset `1` with the last successful boundary.
+  "Last" means last observed, not guaranteed last modified at the source. Offset
+  pagination still requires stable source ordering: deduplication cannot prove that
+  no unseen orders were skipped if Unit4 changes the dataset during a run.
 - **Deletes:** not exposed by the Alumio contract.
 
 ## Unverified against a live tenant

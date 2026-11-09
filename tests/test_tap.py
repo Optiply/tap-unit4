@@ -793,13 +793,16 @@ class PurchaseOrderSyncTests(unittest.TestCase):
                         boundary,
                     )
                     states = [message.value for message in messages if hasattr(message, "value")]
-                    self.assertEqual(len(states), 2)
                     for state in states:
                         self.assertEqual(
                             state["bookmarks"]["purchase_orders"].get("open_order_date"),
                             boundary,
                         )
-                    resumed = TapUnit4(config=config(), state=states[-1])
+                    self.assertEqual(
+                        [message.record for message in messages if hasattr(message, "record")],
+                        [],
+                    )
+                    resumed = TapUnit4(config=config(), state=states[-1] if states else tap.state)
                     with requests_mock.Mocker() as m:
                         m.get(f"{BASE}/purchaseOrders", json=[])
                         records(resumed.streams["purchase_orders"])
@@ -840,7 +843,7 @@ class PurchaseOrderSyncTests(unittest.TestCase):
         with requests_mock.Mocker() as m, patch("singer.write_message"):
             m.get(
                 f"{BASE}/purchaseOrders",
-                json=[self._order("PO-1"), self._order("PO-2")],
+                [{"json": [self._order("PO-1"), self._order("PO-2")]}, {"json": []}],
             )
             stream.sync()
         self.assertNotIn(
@@ -864,7 +867,7 @@ class PurchaseOrderSyncTests(unittest.TestCase):
                 with requests_mock.Mocker() as m, patch("singer.write_message") as output:
                     m.get(
                         f"{BASE}/purchaseOrders",
-                        json=[self._order("GOOD"), invalid],
+                        [{"json": [self._order("GOOD"), invalid]}, {"json": []}],
                     )
                     with self.assertRaises(FatalAPIError):
                         tap.streams["purchase_orders"].sync()
@@ -953,6 +956,7 @@ class PurchaseOrderSyncTests(unittest.TestCase):
             config=config(unit4_purchase_orders_request_workers=10)
         ).streams["purchase_orders"]
         orders = [self._order(f"PO-{i}", "Z" if i % 2 else "O", i) for i in range(21)]
+        orders[-1] = self._order("PO-2", "Z", 20)
         barrier = threading.Barrier(10, timeout=3)
         later_page_done = threading.Event()
         lock = threading.Lock()
@@ -992,7 +996,9 @@ class PurchaseOrderSyncTests(unittest.TestCase):
 
         with patch.object(stream.requests_session, "send", side_effect=send):
             with patch.object(stream, "parse_response", side_effect=parse):
-                self.assertEqual(records(stream), orders)
+                self.assertEqual(
+                    records(stream), [*orders[:2], orders[-1], *orders[3:-1]]
+                )
         self.assertEqual(peak, 10)
         self.assertLess(completed.index(5), completed.index(3))
         self.assertEqual(set(parse_threads), {main_thread})
@@ -1046,35 +1052,84 @@ class PurchaseOrderSyncTests(unittest.TestCase):
             self.assertEqual(records(stream), orders)
         self.assertEqual(attempts, 3)
 
-    def test_duplicate_id_aborts_before_emitting_the_bad_page(self):
-        pages = (
-            [[self._order("PO-1"), self._order("PO-1")]],
-            [[self._order("PO-1"), self._order("PO-2")], [self._order("PO-1")]],
-            [
-                [self._order("PO-1"), self._order("PO-2")],
-                [self._order("PO-3"), self._order("PO-4")],
-                [self._order("PO-1"), self._order("PO-2")],
-            ],
-            [[self._order(37), self._order("37")]],
+    def test_duplicate_orders_emit_last_payload_and_bookmark_final_versions(self):
+        old = {**self._order("PO-1"), "orderDate": "2026-09-01"}
+        old["lines"].append({**old["lines"][0], "id": "PO-1,2"})
+        middle = {**self._order("PO-1", "B", 12), "orderDate": "2026-09-01"}
+        latest = {**self._order("PO-1", "Z", 10), "orderDate": "2026-09-01"}
+        latest["supplierInfo"] = {"id": "S2"}
+        remaining = {**self._order("PO-2", "B"), "orderDate": "2026-09-12"}
+        closed = self._order("PO-3", "Z")
+        cases = (
+            ([[old, latest], [remaining]], [latest, remaining]),
+            ([[latest, latest], [remaining]], [latest, remaining]),
+            (
+                [[old, remaining], [closed, middle], [latest]],
+                [latest, remaining, closed],
+            ),
+            (
+                [[old, remaining], [closed, middle], [latest, remaining]],
+                [latest, remaining, closed],
+            ),
+            (
+                [[{**old, "id": 37}, {**latest, "id": "37"}], [remaining]],
+                [{**latest, "id": "37"}, remaining],
+            ),
         )
-        for source_pages in pages:
-            with self.subTest(pages=source_pages):
-                stream = TapUnit4(
-                    config=config(unit4_purchase_orders_request_workers=5)
-                ).streams["purchase_orders"]
-                emitted = []
+        for source_pages, expected in cases:
+            for workers in (1, 5):
+                with self.subTest(pages=source_pages, workers=workers):
+                    tap = TapUnit4(
+                        config=config(unit4_purchase_orders_request_workers=workers),
+                        state={"bookmarks": {
+                            "purchase_orders": {"open_order_date": "2026-09-01"},
+                        }},
+                    )
 
-                def page(request, _context):
-                    index = (int(query(request)["offset"]) - 1) // 2
-                    return source_pages[index] if index < len(source_pages) else []
+                    def page(request, _context):
+                        index = (int(query(request)["offset"]) - 1) // 2
+                        return source_pages[index] if index < len(source_pages) else []
 
-                with requests_mock.Mocker() as m:
+                    with requests_mock.Mocker() as m, patch("singer.write_message") as output:
+                        m.get(f"{BASE}/purchaseOrders", json=page)
+                        tap.streams["purchase_orders"].sync()
+                    self.assertEqual(
+                        [call.args[0].record for call in output.call_args_list
+                         if hasattr(call.args[0], "record")],
+                        expected,
+                    )
+                    final_state = output.call_args_list[-1].args[0].value
+                    self.assertEqual(
+                        final_state["bookmarks"]["purchase_orders"]["open_order_date"],
+                        "2026-09-12",
+                    )
+
+    def test_invalid_id_or_repeated_full_page_aborts_before_emission(self):
+        invalid_ids = (None, "", " ", True, False, 1.5, [], {})
+        pages = [
+            (100, [self._order("PO-1"), self._order(value)]) for value in invalid_ids
+        ] + [(2, [self._order("PO-1"), self._order("PO-2")])]
+        for page_size, page in pages:
+            with self.subTest(page=page):
+                tap = TapUnit4(
+                    config=config(page_size=page_size),
+                    state={"bookmarks": {
+                        "purchase_orders": {"open_order_date": "2026-09-01"},
+                    }},
+                )
+                with requests_mock.Mocker() as m, patch("singer.write_message") as output:
                     m.get(f"{BASE}/purchaseOrders", json=page)
                     with self.assertRaises(FatalAPIError):
-                        for row in stream.get_records(None):
-                            emitted.append(row)
-                ids = [str(row["id"]) for row in emitted]
-                self.assertEqual(len(ids), len(set(ids)))
+                        tap.streams["purchase_orders"].sync()
+                self.assertEqual(
+                    [call.args[0].record for call in output.call_args_list
+                     if hasattr(call.args[0], "record")],
+                    [],
+                )
+                self.assertEqual(
+                    tap.state["bookmarks"]["purchase_orders"]["open_order_date"],
+                    "2026-09-01",
+                )
 
     def test_concurrent_failure_replays_from_first_page(self):
         for status in (400, 401, 403, 500):
@@ -1102,7 +1157,14 @@ class PurchaseOrderSyncTests(unittest.TestCase):
                         with self.assertRaises(error):
                             stream.sync()
                 states = [message.value for message in messages if hasattr(message, "value")]
-                resumed = TapUnit4(config=config(), state=states[-1])
+                self.assertEqual(
+                    [message.record for message in messages if hasattr(message, "record")],
+                    [],
+                )
+                self.assertNotIn(
+                    "open_order_date", tap.state["bookmarks"]["purchase_orders"]
+                )
+                resumed = TapUnit4(config=config(), state=states[-1] if states else tap.state)
                 with requests_mock.Mocker() as m:
                     m.get(
                         f"{BASE}/purchaseOrders",
