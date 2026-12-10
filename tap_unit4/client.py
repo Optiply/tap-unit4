@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import functools
 import json
 import logging
+import re
+import threading
 import time
 import typing as t
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlencode
 
+import backoff
 import requests
 import singer
 from hotglue_singer_sdk.authenticators import BasicAuthenticator
@@ -24,6 +28,39 @@ logger = logging.getLogger(__name__)
 DEFAULT_PAGE_SIZE = 100
 DEFAULT_MAX_PAGES = 10000
 MAX_RETRY_AFTER_SECONDS = 120.0
+AUTH_RETRY_MAX_TRIES = 8
+SERVER_COOLDOWN_SECONDS = 15.0
+
+
+class Unit4AuthRetryError(RetriableAPIError):
+    """401 after earlier successes in this run: likely Unit4 server trouble, not bad credentials."""
+
+
+class _ServerHealth:
+    """State shared by every stream and worker thread of one tap run."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.had_success = False
+        self._pause_until = 0.0
+
+    def mark_success(self) -> None:
+        self.had_success = True
+
+    def pause(self, seconds: float) -> None:
+        with self._lock:
+            self._pause_until = max(self._pause_until, time.monotonic() + seconds)
+
+    def wait(self) -> None:
+        remaining = self._pause_until - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+
+
+def _error_snippet(response: requests.Response) -> str:
+    """One-line error text: strips IIS HTML so retries don't log a page of markup."""
+    text = re.sub(r"<[^>]+>", " ", response.text or "")
+    return " ".join(text.split())[:200]
 
 
 class Unit4Stream(RESTStream):
@@ -40,6 +77,12 @@ class Unit4Stream(RESTStream):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        # One health object per tap run, shared across streams and worker threads.
+        health = getattr(self._tap, "_unit4_health", None)
+        if health is None:
+            health = _ServerHealth()
+            self._tap._unit4_health = health
+        self._health = health
         self._last_page_fingerprint: tuple | None = None
         self._pages_fetched = 0
 
@@ -97,9 +140,18 @@ class Unit4Stream(RESTStream):
         """Map Unit4 status codes to SDK retry/fatal semantics."""
         status = response.status_code
 
+        if status < 400:
+            self._health.mark_success()
         if status == 401:
-            raise InvalidCredentialsError(
-                "Unit4 authentication failed (401). Check username and password."
+            if not self._health.had_success:
+                # 401 before anything worked in this run: real bad credentials, fail fast.
+                raise InvalidCredentialsError(
+                    "Unit4 authentication failed (401). Check username and password."
+                )
+            # Earlier requests succeeded with the same credentials: treat as server trouble.
+            self._health.pause(SERVER_COOLDOWN_SECONDS)
+            raise Unit4AuthRetryError(
+                f"Unit4 401 for {self.path} after successful requests; retrying.", response
             )
         if status == 403:
             raise FatalAPIError(
@@ -117,11 +169,42 @@ class Unit4Stream(RESTStream):
                 time.sleep(wait)
             raise RetriableAPIError(f"Unit4 rate limited (429) for {self.path}", response)
         if status in self.extra_retry_statuses or status >= 500:
+            if status >= 500:
+                self._health.pause(SERVER_COOLDOWN_SECONDS)
             raise RetriableAPIError(
-                f"Unit4 {status} for {self.path}: {response.text[:300]}", response
+                f"Unit4 {status} for {self.path}: {_error_snippet(response)}", response
             )
         if 400 <= status < 500:
-            raise FatalAPIError(f"Unit4 {status} for {self.path}: {response.text[:300]}")
+            raise FatalAPIError(f"Unit4 {status} for {self.path}: {_error_snippet(response)}")
+
+    def _request(self, prepared_request, context):
+        """Every worker waits out a shared cooldown after any 5xx or suspicious 401."""
+        self._health.wait()
+        return super()._request(prepared_request, context)
+
+    def backoff_wait_generator(self):
+        """Waits of about 5, 10, 20, 40, 60, 60s (with jitter): long enough for an IIS app-pool restart."""
+        return backoff.expo(factor=5, max_value=60)
+
+    def backoff_max_tries(self) -> int:
+        return AUTH_RETRY_MAX_TRIES
+
+    def request_decorator(self, func):
+        """If 401s outlast every retry, report them as an auth failure with a clear message."""
+        decorated = super().request_decorator(func)
+
+        @functools.wraps(decorated)
+        def wrapper(*args, **kwargs):
+            try:
+                return decorated(*args, **kwargs)
+            except Unit4AuthRetryError as exc:
+                raise InvalidCredentialsError(
+                    f"Unit4 kept returning 401 for {self.path} after "
+                    f"{AUTH_RETRY_MAX_TRIES} tries, although earlier requests in this run "
+                    "succeeded. Check whether the Unit4 server is up before changing credentials."
+                ) from exc
+
+        return wrapper
 
     def _retry_after_seconds(self, response: requests.Response) -> float:
         """Parse Retry-After (seconds or HTTP date), bounded to a sane maximum."""
