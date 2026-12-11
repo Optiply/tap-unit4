@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import functools
 import json
 import logging
+import re
+import threading
 import time
 import typing as t
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlencode
 
+import backoff
 import requests
 import singer
 from hotglue_singer_sdk.authenticators import BasicAuthenticator
 from hotglue_singer_sdk.exceptions import FatalAPIError, RetriableAPIError
-from hotglue_singer_sdk.helpers.jsonpath import extract_jsonpath
 from hotglue_singer_sdk.streams import RESTStream
 from hotglue_singer_sdk.tap_base import InvalidCredentialsError
 from singer import StateMessage
@@ -23,6 +28,39 @@ logger = logging.getLogger(__name__)
 DEFAULT_PAGE_SIZE = 100
 DEFAULT_MAX_PAGES = 10000
 MAX_RETRY_AFTER_SECONDS = 120.0
+AUTH_RETRY_MAX_TRIES = 8
+SERVER_COOLDOWN_SECONDS = 15.0
+
+
+class Unit4AuthRetryError(RetriableAPIError):
+    """401 after earlier successes in this run: likely Unit4 server trouble, not bad credentials."""
+
+
+class _ServerHealth:
+    """State shared by every stream and worker thread of one tap run."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.had_success = False
+        self._pause_until = 0.0
+
+    def mark_success(self) -> None:
+        self.had_success = True
+
+    def pause(self, seconds: float) -> None:
+        with self._lock:
+            self._pause_until = max(self._pause_until, time.monotonic() + seconds)
+
+    def wait(self) -> None:
+        remaining = self._pause_until - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+
+
+def _error_snippet(response: requests.Response) -> str:
+    """One-line error text: strips IIS HTML so retries don't log a page of markup."""
+    text = re.sub(r"<[^>]+>", " ", response.text or "")
+    return " ".join(text.split())[:200]
 
 
 class Unit4Stream(RESTStream):
@@ -32,7 +70,6 @@ class Unit4Stream(RESTStream):
     List endpoints return a top-level JSON array and page with limit/offset.
     """
 
-    records_jsonpath = "$[*]"
     extra_retry_statuses = [408, 429]
 
     # Set on paginated streams. Used to fingerprint pages for loop detection.
@@ -40,6 +77,12 @@ class Unit4Stream(RESTStream):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        # One health object per tap run, shared across streams and worker threads.
+        health = getattr(self._tap, "_unit4_health", None)
+        if health is None:
+            health = _ServerHealth()
+            self._tap._unit4_health = health
+        self._health = health
         self._last_page_fingerprint: tuple | None = None
         self._pages_fetched = 0
 
@@ -97,16 +140,27 @@ class Unit4Stream(RESTStream):
         """Map Unit4 status codes to SDK retry/fatal semantics."""
         status = response.status_code
 
+        if status < 400:
+            self._health.mark_success()
         if status == 401:
-            raise InvalidCredentialsError(
-                "Unit4 authentication failed (401). Check username and password."
+            if not self._health.had_success:
+                # 401 before anything worked in this run: real bad credentials, fail fast.
+                raise InvalidCredentialsError(
+                    "Unit4 authentication failed (401). Check username and password."
+                )
+            # Earlier requests succeeded with the same credentials: treat as server trouble.
+            self._health.pause(SERVER_COOLDOWN_SECONDS)
+            raise Unit4AuthRetryError(
+                f"Unit4 401 for {self.path} after successful requests; retrying.", response
             )
         if status == 403:
             raise FatalAPIError(
                 f"Unit4 403 Forbidden for {self.path}. Check the API user's permissions."
             )
-        if status in (204, 404):
-            # 404 is treated as an empty result (e.g. offset past the last page).
+        if status == 204:
+            return
+        if status == 404 and self.paginated and self._pages_fetched > 0:
+            # Unit4 may signal the end of offset pagination with a 404.
             return
         if status == 429:
             wait = self._retry_after_seconds(response)
@@ -115,11 +169,42 @@ class Unit4Stream(RESTStream):
                 time.sleep(wait)
             raise RetriableAPIError(f"Unit4 rate limited (429) for {self.path}", response)
         if status in self.extra_retry_statuses or status >= 500:
+            if status >= 500:
+                self._health.pause(SERVER_COOLDOWN_SECONDS)
             raise RetriableAPIError(
-                f"Unit4 {status} for {self.path}: {response.text[:300]}", response
+                f"Unit4 {status} for {self.path}: {_error_snippet(response)}", response
             )
         if 400 <= status < 500:
-            raise FatalAPIError(f"Unit4 {status} for {self.path}: {response.text[:300]}")
+            raise FatalAPIError(f"Unit4 {status} for {self.path}: {_error_snippet(response)}")
+
+    def _request(self, prepared_request, context):
+        """Every worker waits out a shared cooldown after any 5xx or suspicious 401."""
+        self._health.wait()
+        return super()._request(prepared_request, context)
+
+    def backoff_wait_generator(self):
+        """Waits of about 5, 10, 20, 40, 60, 60s (with jitter): long enough for an IIS app-pool restart."""
+        return backoff.expo(factor=5, max_value=60)
+
+    def backoff_max_tries(self) -> int:
+        return AUTH_RETRY_MAX_TRIES
+
+    def request_decorator(self, func):
+        """If 401s outlast every retry, report them as an auth failure with a clear message."""
+        decorated = super().request_decorator(func)
+
+        @functools.wraps(decorated)
+        def wrapper(*args, **kwargs):
+            try:
+                return decorated(*args, **kwargs)
+            except Unit4AuthRetryError as exc:
+                raise InvalidCredentialsError(
+                    f"Unit4 kept returning 401 for {self.path} after "
+                    f"{AUTH_RETRY_MAX_TRIES} tries, although earlier requests in this run "
+                    "succeeded. Check whether the Unit4 server is up before changing credentials."
+                ) from exc
+
+        return wrapper
 
     def _retry_after_seconds(self, response: requests.Response) -> float:
         """Parse Retry-After (seconds or HTTP date), bounded to a sane maximum."""
@@ -141,8 +226,12 @@ class Unit4Stream(RESTStream):
 
     def _json(self, response: requests.Response) -> t.Any:
         """Decode JSON or fail loudly; a malformed page must not end a sync silently."""
-        if response.status_code in (204, 404) or not response.content:
+        if response.status_code in (204, 404):
             return []
+        if not response.content:
+            raise FatalAPIError(
+                f"Unit4 returned an empty response body for {self.path}."
+            )
         try:
             return response.json()
         except (json.JSONDecodeError, requests.exceptions.JSONDecodeError) as exc:
@@ -150,16 +239,19 @@ class Unit4Stream(RESTStream):
                 f"Unit4 returned non-JSON for {self.path}: {response.text[:300]}"
             ) from exc
 
-    def parse_response(self, response: requests.Response) -> t.Iterable[dict]:
-        """Yield records from a top-level JSON array."""
+    def _list_records(self, response: requests.Response) -> list[dict]:
         payload = self._json(response)
-        if self.records_jsonpath == "$[*]" and not isinstance(payload, list):
+        if not isinstance(payload, list):
             raise FatalAPIError(
                 f"Unit4 {self.path} returned {type(payload).__name__}, expected a list."
             )
-        for record in extract_jsonpath(self.records_jsonpath, input=payload):
-            if isinstance(record, dict):
-                yield record
+        if any(not isinstance(record, dict) for record in payload):
+            raise FatalAPIError(f"Unit4 {self.path} returned a non-object list item.")
+        return payload
+
+    def parse_response(self, response: requests.Response) -> t.Iterable[dict]:
+        """Yield records from a top-level JSON array."""
+        yield from self._list_records(response)
 
     def request_records(self, context) -> t.Iterable[dict]:
         """Reset pagination guards for each independent paging run."""
@@ -167,12 +259,54 @@ class Unit4Stream(RESTStream):
         self._pages_fetched = 0
         yield from super().request_records(context)
 
+    def _request_pages(self, context, workers: int) -> t.Iterable[list[dict]]:
+        """Prefetch bounded offset pages; parse and consume them on the main thread."""
+        self._last_page_fingerprint = None
+        self._pages_fetched = 0
+        page_size = self.page_size
+        request = self.request_decorator(self._request)
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            try:
+                prepared = self.prepare_request(context, None)
+                pending.append((
+                    1, prepared, executor.submit(request, prepared, context),
+                ))
+                next_offset = 1 + page_size
+                while pending:
+                    offset, prepared, future = pending.popleft()
+                    response = future.result()
+                    self.update_sync_costs(prepared, response, context)
+                    page = list(self.parse_response(response))
+                    if len(page) > page_size:
+                        raise FatalAPIError(
+                            f"Unit4 {self.path} returned more records than the requested limit."
+                        )
+                    continuation = self.get_next_page_token(response, offset)
+                    yield page
+                    if continuation is None:
+                        return
+                    # Confirm the first full page before speculating; preserve offset order.
+                    while (
+                        len(pending) < workers
+                        and (next_offset - 1) // page_size < self.max_pages
+                    ):
+                        prepared = self.prepare_request(context, next_offset)
+                        pending.append((
+                            next_offset, prepared,
+                            executor.submit(request, prepared, context),
+                        ))
+                        next_offset += page_size
+            finally:
+                for _, _, future in pending:
+                    future.cancel()
+
     def get_url_params(self, context, next_page_token) -> dict[str, t.Any]:
-        """Return query params; subclasses extend via extra_url_params()."""
+        """Return one-based pagination params plus endpoint-specific values."""
         params: dict[str, t.Any] = {}
         if self.paginated:
             params["limit"] = self.page_size
-            params["offset"] = next_page_token or 0
+            params["offset"] = 1 if next_page_token is None else next_page_token
         params.update(self.extra_url_params(context))
         return params
 
@@ -199,7 +333,7 @@ class Unit4Stream(RESTStream):
         if not self.paginated or response.status_code in (204, 404):
             return None
 
-        page = [r for r in self._json(response) if isinstance(r, dict)]
+        page = self._list_records(response)
         if len(page) < self.page_size:
             return None
 
@@ -219,7 +353,7 @@ class Unit4Stream(RESTStream):
                 f"Unit4 {self.path} exceeded max_pages={self.max_pages}; aborting."
             )
 
-        return (previous_token or 0) + len(page)
+        return (1 if previous_token is None else previous_token) + len(page)
 
     def _write_state_message(self) -> None:
         """Write HotGlue-compatible state without partition noise."""
